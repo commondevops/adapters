@@ -2,276 +2,306 @@
 
 ## Overview
 
-OSWorld-V2 ([xlang-ai/OSWorld-V2](https://github.com/xlang-ai/OSWorld-V2), named OSWorld 2.0 in its paper) evaluates computer-use agents on long-horizon desktop tasks. Each task starts an Ubuntu desktop virtual machine in a prepared state (open applications, files, browser tabs, accounts on mocked websites) and asks for work a person would do there: edit a presentation, book through a website, cut a video, set up a development environment, file a form. A Python scorer written for that task inspects the machine and the websites afterwards and returns a score between 0 and 1.
+This adapter brings [OSWorld-V2](https://github.com/xlang-ai/OSWorld-V2) to Harbor for evaluating computer-use agents on long-horizon tasks across desktop applications and websites, including office productivity, software development and multimedia editing.
 
-- **Source release:** tag `osworld-v2.1`, 108 tasks. Code is Apache-2.0. The task classes and assets are distributed through gated Hugging Face datasets (see [Installation / Prerequisites](#installation--prerequisites)). "Upstream" in this README means OSWorld-V2.
-- **Oracle result: 75 of the 108 tasks pass at reward 1.0**, in one job with zero exceptions. The do-nothing agent reaches reward 1.0 on none of them.
-- **The other 33 tasks are excluded from the verified set for now:**
-  - 14 are scored by a judge model. Their oracles are written and need the benchmark's judge model to be verified.
-  - 4 need upstream's proxy and were not run without it.
-  - 15 are excluded for other reasons; for 6 of them a public report on upstream's tracker already covers the defect.
-- **Oracles are written for 102 of the 108 tasks**, including 27 of the 33 excluded ones.
-- **Kept from the original:** upstream's VM image, and its task setup code and scorer code, which are not modified. How they are run differs in the ways listed under [Deviations from the original benchmark](#deviations-from-the-original-benchmark).
-- **Publication status:** upstream gates its task content, and this adapter's oracles and generated tasks are built from it. The adapter's code, oracles and generated tasks are not published yet, while it is settled with the Harbor team and upstream what may be. This README describes the adapter as it was run locally, names tasks by number only, and describes no task's instruction, answer or solution.
-- **Terms:** an *oracle* is a scripted reference solution, used to check that a generated task can be set up and scored at reward 1.0. The *controller* is the service that runs upstream's code. *Mocked websites* are the stand-ins for real sites that upstream publishes for self-hosting. A *stand-in judge* is a substitute model used in development in place of the benchmark's judge model.
+The adapter targets the `osworld-v2.1` release and includes 95 of the original 108 tasks, 73 of which belong to the offline subset. The remaining 13 tasks are documented under [Excluded Tasks](#excluded-tasks).
+
+The original benchmark code is licensed under Apache 2.0. Task definitions and assets require gated access through Hugging Face.
 
 ## What is OSWorld-V2?
 
-OSWorld-V2 is the successor of OSWorld, introduced in "OSWorld 2.0: Benchmarking Computer Use Agents on Long-Horizon Real-World Tasks" ([arXiv 2606.29537](https://arxiv.org/abs/2606.29537), [project page](https://osworld-v2.xlang.ai/)). It is aimed at developers of agents that operate a graphical desktop through screenshots, mouse and keyboard, with or without shell access. Each task's scorer returns a number from 0 to 1, and many scorers award partial credit. The paper reports two metrics over the tasks: binary completion and the partial score. Some scorers call a judge model, some tasks include a simulated user the agent may question, and many tasks use mocked websites that upstream publishes for self-hosting.
+Introduced in [OSWorld 2.0: Benchmarking Computer Use Agents on Long-Horizon Real-World Tasks](https://arxiv.org/abs/2606.29537), the benchmark evaluates an agent's ability to complete real-world workflows that require reasoning across multiple sources, responding to changing conditions and interacting with users.
+
+Tasks are evaluated against the resulting environment state and output files using programmatic checks and, where applicable, model-based judgments. Each task receives a score between 0 and 1. The benchmark reports both binary completion and partial scores.
 
 ## Adapter Features
 
-- **Upstream's setup and scorer code, not modified.** Each task runs three services: `main` (where the agent or the oracle runs), `vm` (the benchmark's Ubuntu image under QEMU/KVM) and `controller` (upstream's code at the pinned release). The controller attaches upstream's `DesktopEnv` to the VM, runs the task's own setup once, and at the end runs the task's own scorer. The one piece of upstream's code path that is replaced is the VM provider, because upstream has no provider that attaches to a VM something else started.
-- **Separate verifier.** After the agent stops, a collect step asks the controller for the scorer's result and stores it; the verifier, in its own container, turns that result into the reward. The agent's container never holds the scorer, the task class or the gold files.
-- **A `desktop` command for terminal agents.** `main` contains a small command-line tool (Python standard library only) that talks to the VM: `screenshot`, `click`, `move`, `drag`, `scroll`, `type`, `key`, `bash`, `upload`, `download`. Mouse and keyboard actions run as `pyautogui` calls in the VM, the same primitive upstream's agents use.
-- **Run-time instructions.** For tasks whose instruction contains values generated when the task is loaded, the instruction is written by the controller at start-up and the agent is pointed to the file `/taskinfo/instruction.md`.
-- **Upstream's run conditions.** As upstream's benchmark runners do, the controller waits 60 seconds after task setup and switches VNC and screen recording off in the VM. If a task's setup fails, the trial fails without a score, so that a retry starts from a fresh VM; upstream reverts the VM and retries.
-- **Upstream's safety report, kept apart from the reward.** Some scorers return a safety report beside the score: checks for harmful side effects such as a changed reference document, raised privileges or a filled disk. The adapter stores the scorer's whole result, safety report included, in each trial's `artifacts/result/result.json`. The reward is upstream's completion score only, as upstream reports the two separately.
-- **One oracle per adapted task.** Upstream ships no solutions. Each oracle acts only on the VM and the websites and is accepted only if upstream's scorer returns exactly 1.0. Some oracles use reference files from upstream's assets (see [Known limitations](#known-limitations)).
-- **Judge and simulated-user settings.** Upstream's `OSWORLD_EVAL_MODEL_*` and `OSWORLD_USER_SIM_*` variables, `OPENAI_API_KEY`, `OPENAI_BASE_URL` and `ANTHROPIC_API_KEY` are passed from the environment the run is started in to the controller only. They are not in `[verifier.env]`, because upstream's scorer, which makes the judge calls, runs in the controller against the live VM and not in the verifier.
+- **Task generation** — Generates Harbor tasks from locally downloaded benchmark definitions and assets.
+- **Desktop environment** — Provisions a dedicated desktop VM for each trial using the original benchmark's Docker provider image and virtual disk.
+- **Desktop interaction** — Provides a `desktop` CLI for screenshots, mouse and keyboard input, shell execution and file transfer.
+- **Setup and evaluation** — Uses a controller container to execute the original benchmark's setup and evaluation procedures, preserving partial credit.
+- **Dynamic instructions** — Provides instructions generated during task initialization to the agent at runtime.
+- **Multi-phase tasks** — Maps individual phases to Harbor steps, preserving progression requirements and cumulative scoring.
+- **Offline evaluation** — Includes a separate job configuration for the benchmark's offline subset.
 
 ## Generated Task Structure
 
-```
-osworld-v2/
-├── osworld-v2__{task_id}/
-│   ├── task.toml                    # Limits, the collect step, the separate verifier
-│   ├── instruction.md               # How to use `desktop`, then upstream's instruction
-│   ├── environment/
-│   │   ├── Dockerfile               # The agent's container
-│   │   ├── desktop                  # The command installed in it
-│   │   ├── docker-compose.yaml      # main, vm and controller services
-│   │   └── controller/
-│   │       ├── Dockerfile           # Controller base image plus this task
-│   │       ├── task/                # The task class and the modules it imports
-│   │       └── assets/              # This task's assets (setup files, scorer references)
-│   ├── solution/
-│   │   └── solve.sh                 # The oracle, with its helper files
-│   └── tests/
-│       ├── Dockerfile               # The verifier's container
-│       └── test.sh                  # Writes the collected score as the reward
+Each task is generated under `datasets/osworld-v2/` with the following structure.
+
+```text
+osworld-v2__<task_id>/
+├── task.toml                  # Task configuration and metadata
+├── instruction.md             # Agent instructions
+├── environment/
+│   ├── Dockerfile             # Agent environment
+│   ├── docker-compose.yaml    # Agent, desktop VM and controller
+│   ├── desktop                # Desktop interaction CLI
+│   └── controller/
+│       ├── Dockerfile         # Task-specific controller image
+│       ├── task/              # Original task class and dependencies
+│       └── assets/            # Task assets
+├── solution/
+│   └── solve.sh               # Placeholder without the private oracle solution
+└── tests/
+    ├── Dockerfile             # Verifier environment
+    └── test.sh                # Report the evaluator's score to Harbor
 ```
 
-The adapter code:
+Multi-phase tasks share the same environment across phases, with instructions and oracle solutions organized under `steps/` in place of the root-level `instruction.md` and `solution/`.
 
-```
-src/osworld-v2/
-├── README.md
-├── adapter_metadata.json
-├── parity_experiment.json
-├── pyproject.toml
-├── run_osworld-v2.yaml
-└── src/osworld_v2/
-    ├── __init__.py
-    ├── adapter.py
-    ├── main.py
-    ├── adapted_tasks.txt            # Ids generated by default
-    ├── controller/                  # Controller base image: Dockerfile and daemon
-    ├── oracle_lib/                  # Helper shared by the scripted oracles
-    ├── oracles/                     # One oracle per task (gated content, not published)
-    └── task-template/
-        ├── task.toml
-        ├── instruction.md
-        ├── environment/
-        ├── solution/
-        └── tests/
+```text
+steps/
+├── phase-1/
+│   ├── instruction.md
+│   └── solution/
+│       └── solve.sh
+├── phase-2/
+│   ├── instruction.md
+│   └── solution/
+│       └── solve.sh
+└── ...
 ```
 
 ## Run Evaluation / Harness
 
 ### Running with Datasets Registry
 
-```bash
-# Oracle (once the dataset is registered; the organization prefix is set at registration)
-uv run harbor run -d osworld-v2
-
-# An agent and model of your choice
-uv run harbor run -d osworld-v2 -a <agent_name> -m "<model_name>"
-```
-
-The dataset is not registered yet, so these two commands do not work today; use the local commands below. The tasks need the prerequisites below on the machine that runs them (KVM, the VM image, the mocked-website deployment), whichever way the task directories were obtained.
+The adapted dataset has not yet been published to the Harbor registry. To run evaluations, generate the task directories locally using the instructions under [Usage: Create Task Directories](#usage-create-task-directories).
 
 ### Using Job Configurations
 
+Both configurations read from `datasets/osworld-v2/` and default to the oracle agent. The [oracle solutions](#oracle-verification) are private, so specify your agent and model when running from this checkout.
+
+From the adapters repository root, choose one configuration.
+
+| Selection | Command |
+|---|---|
+| Full adapted dataset | `harbor run -c src/osworld-v2/run_osworld-v2.yaml -a <agent_name> -m <model_name>` |
+| Offline subset | `harbor run -c src/osworld-v2/run_osworld-v2_offline.yaml -a <agent_name> -m <model_name>` |
+
+The offline configuration selects the [adapted tasks](src/osworld_v2/adapted_tasks.txt) on the [offline list for `osworld-v2.1`](https://github.com/xlang-ai/OSWorld-V2/blob/osworld-v2.1/evaluation_examples/test_v2_offline_no_internet.json). It filters task names without changing network access.
+
+Results are saved under `jobs/` by default. To resume an interrupted job, replace `<job_name>` with the name of its directory.
+
 ```bash
-# From the repository root: oracle on the locally generated tasks
-uv run harbor run -c src/osworld-v2/run_osworld-v2.yaml
-
-# The same with an agent
-uv run harbor run -c src/osworld-v2/run_osworld-v2.yaml -a <agent_name> -m "<model_name>"
-
-# Or point at a dataset directory
-uv run harbor run -p datasets/osworld-v2 -a <agent_name> -m "<model_name>"
+harbor job resume -p "jobs/<job_name>"
 ```
-
-Results are saved in `jobs/` by default (`jobs_dir` in the YAML). Each trial keeps the controller's log, with upstream's setup and scorer output, under `artifacts/result/controller.log`.
 
 ### Running Individual Trial
 
+From the adapters repository root, replace `001` with the desired task ID and specify your agent and model.
+
 ```bash
-uv run harbor trial start -p datasets/osworld-v2/osworld-v2__067
-uv run harbor trial start -p datasets/osworld-v2/osworld-v2__067 -a <agent_name> -m "<model_name>"
+harbor trial start -p datasets/osworld-v2/osworld-v2__001 -a <agent_name> -m <model_name>
 ```
+
+Trial results are saved under `trials/` by default.
 
 ## Usage: Create Task Directories
 
-The tasks are not published, so this is the way to obtain them. With the prerequisites below in place, generate one task and run its oracle locally:
+With the environment variables from **Installation / Prerequisites** exported, run the following from the adapters repository root.
 
 ```bash
 cd src/osworld-v2
-uv run osworld-v2 --output-dir ../../datasets/osworld-v2 \
-  --osworld-root /path/to/OSWorld-V2 --task-ids 001 --build-controller-image
-cd ../.. && uv run harbor trial start -p datasets/osworld-v2/osworld-v2__001 -a oracle
+uv run osworld-v2 \
+    --output-dir ../../datasets/osworld-v2 \
+    --build-controller-image
 ```
 
-To generate the whole default set (79 tasks: the 75 that pass the oracle and the 4 that need upstream's proxy; the list is `src/osworld_v2/adapted_tasks.txt`):
+This builds the shared controller image and generates one directory per [adapted task](src/osworld_v2/adapted_tasks.txt) under `datasets/osworld-v2/`, following the [Generated Task Structure](#generated-task-structure).
 
-```bash
-cd src/osworld-v2
-uv run osworld-v2 --output-dir ../../datasets/osworld-v2 \
-  --osworld-root /path/to/OSWorld-V2 \
-  --website-host-suffix <host suffix of the mocked-website deployment> \
-  --build-controller-image
-```
+The controller image can be reused across subsequent generations.
 
-Flags:
-- `--output-dir`: where to write the tasks (default `datasets/osworld-v2` at the repository root).
-- `--limit`: generate only the first N tasks.
-- `--overwrite`: replace task directories that already exist.
-- `--task-ids`: generate only these ids (three digits, for example `067 045`). Any of the 108 ids can be named; without this flag the adapted set is generated.
-- `--osworld-root`: the prepared OSWorld-V2 checkout (default `$OSWORLD_V2_ROOT`, else `./OSWorld-V2`).
-- `--qcow2-path`: the unpacked VM image (default `$OSWORLD_V2_QCOW2`, else `<osworld-root>/docker_vm_data/osworld-v2-ubuntu-x86.qcow2`).
-- `--website-host-suffix`: host suffix of the mocked-website deployment (default `$WEBSITE_HOST_SUFFIX`).
-- `--build-controller-image`: build the controller base image first. Needed once, and again after the checkout changes.
+### Available options
+
+| Argument | Description |
+|---|---|
+| `--output-dir` | Destination directory. Defaults to `datasets/osworld-v2/` at the repository root. |
+| `--limit` | Generate only the first N tasks. |
+| `--overwrite` | Replace existing task directories. |
+| `--task-ids` | Generate specific task IDs, overriding the default selection. |
+| `--osworld-root` | Path to the OSWorld-V2 checkout. Defaults to `OSWORLD_V2_ROOT` or `./OSWorld-V2`. |
+| `--qcow2-path` | Path to the extracted VM disk. Defaults to `OSWORLD_V2_QCOW2` or the disk under `docker_vm_data/` in the checkout. |
+| `--website-host-suffix` | Host suffix of the mocked website deployment. Defaults to `WEBSITE_HOST_SUFFIX`. |
+| `--build-controller-image` | Build the shared controller image before generating tasks. |
+
+Existing task directories are preserved by default. When generating a different selection, use a separate output directory since `--overwrite` only replaces the selected tasks.
 
 ## Comparison with Original Benchmark (Parity)
 
-Parity has not been run. The plan is to be agreed with the Harbor team, as the adapter specification requires before any parity run.
-
-- **Intended approach**: the specification's Scenario 3. Upstream evaluates with its own screenshot-driven agent, so parity would run that agent on both sides, on the same Docker VM image, plus one run with a standard agent.
-- **Not built yet**: the Harbor-side version of that agent.
-- **Subset**: parity would run on a subset of the tasks, generated with `--split parity`, which is to be added.
-- **Metrics**: upstream's two, binary completion and partial score, as mean ± sample SEM.
-- **Reproduction commands** for both sides will be added here with the runs, together with the table and `parity_experiment.json`.
-
-| Agent | Model | Metric | Runs | Dataset Size | Original (mean ± SEM) | Harbor (mean ± SEM) |
-|-------|-------|--------|------|--------------|-----------------------|---------------------|
-| pending | pending | pending | pending | pending | pending | pending |
+Parity experiments are pending coordination with the Harbor team.
 
 ## Notes & Caveats
 
-Upstream gates its task content so that task answers, setup logic and evaluator details are not found online. In these notes a task is described only by what upstream's public repository lists for it; anything more specific is recorded privately and can be shown to reviewers who have access to the gated datasets.
+### Gated Task Content
+
+OSWorld-V2 restricts access to [task definitions and assets](https://github.com/xlang-ai/OSWorld-V2/blob/osworld-v2.1/README.md#download-task-classes-and-assets) to prevent benchmark leakage. The adapter reads these files from your local checkout. Keep generated tasks, controller images and execution records private.
 
 ### Oracle Verification
 
-`harbor run -p datasets/osworld-v2 -a oracle -n 4`, Harbor 0.27.0, local Docker with KVM, OSWorld-V2 and its mocked websites at tag `osworld-v2.1`:
+Oracle solutions were developed for all 108 tasks in `osworld-v2.1` and are kept private because they contain gated task material. The following Harbor run used those solutions for all 95 included tasks.
 
-- **Oracle**: 75 of the 75 tasks run pass at reward 1.0, zero exceptions, in one job. Each of the 75 also passed in an earlier, separate run of the same adapter. None of the 75 needs a judge model, the proxy or GitLab.
-- **Nop** (`-a nop`, same 75 tasks): 73 at reward 0.0 and 2 at 0.05, zero exceptions.
-- **Checked per trial**: the scorer's own score is exactly 1.0 before any limiting; task setup completed on its first run; VNC and screen recording were off, as in upstream's runners; no scorer error and no exception.
-- **Safety reports**: returned by 10 of the 75 tasks; every check passed with no penalty.
-- **Agent time limit at the time of the runs**: 3,600 seconds. It is now 82,800 seconds (see Known limitations). The limit plays no part in an oracle or Nop run; nothing else in the adapter changed after the runs.
-- **Original side**: upstream's single-task tool (`scripts/python/manual_examine.py`) was run on the same machine with the Docker provider, and it set up and scored a task. None of the 75 oracles failed, so none needed a cross-check on the original side.
+![Harbor oracle results for 95 tasks with zero exceptions and a mean reward of 1.000](oracle_run_summary.svg)
+
+Task 075 earned full credit on every check, but floating-point arithmetic produced a reward of `0.9999999999999999` in both Harbor and OSWorld-V2.
+
+The remaining 13 oracle solutions have been retained to verify upstream corrections and integrate the affected tasks as they are resolved.
 
 ### Excluded Tasks
 
-The adapter specification asks for the oracle to pass on every task. Here it passes on 75 of the 108. The other 33 are excluded from the verified set until the reason for each is resolved: 003 006 007 008 011 019 020 025 026 031 035 036 037 041 048 050 055 056 062 070 074 075 077 078 079 081 082 087 089 090 092 093 098.
+The following 13 tasks are excluded from the `osworld-v2.1` adaptation pending upstream remediation, in accordance with [Harbor's oracle verification requirements](https://github.com/harbor-index/adapters/blob/main/docs/adapters.mdx#broken-oracles-in-the-original-benchmark).
 
-Upstream's public repository does not state which task needs which service, so the reasons are given by count. Each task is counted once, under its main reason; some tasks in one row also need a judge model or the proxy.
+Exclusions are classified according to the [OSWorld-V2 task analysis criteria](https://github.com/xlang-ai/OSWorld-V2/blob/osworld-v2.1/.codex/skills/analyze-task/prompts/analyze-single-task.md#L33-L61).
 
-| Tasks | Reason | What would resolve it |
-|---|---|---|
-| 14 | Scored by a judge model. An oracle is written for each. In development, against a stand-in judge, 11 scored 1.0, one scored 0.9999999999999999, one scored 0.975 and one was not run. None has been run with the benchmark's judge model | Judge-model access, then one run |
-| 10 | In development no oracle reached reward 1.0; 3 of the 10 have no oracle. For 6 of the 10 a public report on upstream's tracker covers the defect, one of them in part (see [Benchmark bugs discovered](#benchmark-bugs-discovered)). The causes have not been re-examined on the current adapter | A re-run of each, then a decision on each |
-| 4 | Need upstream's proxy, which upstream recommends for them. An oracle is written for each. They are still on the generator's default list and were not run without the proxy | Setting up the proxy |
-| 2 | Need upstream's self-hosted GitLab deployment, which was not set up. No oracle is written | Setting up GitLab, then writing the oracles |
-| 2 | Cannot be run with this adapter yet. An oracle is written for each | Fixes in the adapter |
-| 1 | No oracle is written | Writing one |
+| Task | Failed check | Finding | Upstream |
+|---|---|---|---|
+| 006 | Feasibility | A required document was inaccessible and no alternative copy was available. | [Issue #498](https://github.com/xlang-ai/OSWorld-V2/issues/498) |
+| 011 | Feasibility, false negative | Human verification prevented unattended access to required resources. The evaluator also penalized valid references. | [Issue #531](https://github.com/xlang-ai/OSWorld-V2/issues/531) |
+| 015 | False positive | Two independently incomplete submissions received full credit. | [Issue #532](https://github.com/xlang-ai/OSWorld-V2/issues/532) |
+| 019 | False negative | A correctly completed submission received inconsistent scores across repeated evaluations. | [PR #254](https://huggingface.co/datasets/xlangai/osworld_v2_tasks/discussions/254) |
+| 020 | Instruction and environment alignment | The supplied website does not support a required operation. The same oracle earned full credit with the proposed correction. | [Issue #500](https://github.com/xlang-ai/OSWorld-V2/issues/500) · [Website PR #1](https://github.com/Task-Web/budgetwise_web/pull/1) |
+| 037 | Environment setup, false negative | Setup reported success after a dependency installation failed. Independently, rate-limited reference requests caused the evaluator to withhold credit for correct work. | [Issue #493](https://github.com/xlang-ai/OSWorld-V2/issues/493) |
+| 055, 056 | Evaluator execution | Both evaluators failed to locate the required renderer in the Docker environment. Both tasks earned full credit during local verification with the proposed correction. | [Issue #460](https://github.com/xlang-ai/OSWorld-V2/issues/460) · [PR #241](https://huggingface.co/datasets/xlangai/osworld_v2_tasks/discussions/241) |
+| 076 | False positive | A submission with an unresolved layout defect received full credit. | [Issue #533](https://github.com/xlang-ai/OSWorld-V2/issues/533) |
+| 077 | Instruction alignment, false positive, false negative | Task materials contain conflicting requirements. Both visual and semantic evaluation produced incorrect verdicts. | [Issue #530](https://github.com/xlang-ai/OSWorld-V2/issues/530) |
+| 079 | False negative | Two visual checks withheld credit from the benchmark's own completed presentation across separate evaluations. | [PR #255](https://huggingface.co/datasets/xlangai/osworld_v2_tasks/discussions/255) |
+| 092 | Do-nothing evaluation, false positive | The initial environment received partial credit. An incomplete submission received full credit. | [Issue #534](https://github.com/xlang-ai/OSWorld-V2/issues/534) |
+| 093 | False negative | A response parsing error caused the evaluator to withhold credit for correct work. A separate Qt 6 compatibility issue affects annotation evaluation. | [Issue #487](https://github.com/xlang-ai/OSWorld-V2/issues/487) · [PR #252](https://huggingface.co/datasets/xlangai/osworld_v2_tasks/discussions/252) |
 
-### Known Issues
+### Special Treatments
 
-The oracle passes on these 15 tasks. Each has an issue a reader of the results should know about, and the Harbor team can decide whether each stays in the set: 016 017 022 023 024 027 034 039 047 051 069 086 091 095 108.
+In `osworld-v2.1`, task 033 can report successful setup following a failed dependency installation. A correction has been proposed upstream in [PR #251](https://huggingface.co/datasets/xlangai/osworld_v2_tasks/discussions/251).
 
-| Tasks | Known issue |
+The Harbor controller and local OSWorld-V2 runner verify the completion of the following setup operations.
+
+| Operation | Tasks |
 |---|---|
-| 016 017 027 | They need the live internet (they are not on upstream's offline list), and an issue related to that was found during oracle verification |
-| 024 034 095 | On upstream's human-in-the-loop list; see "No simulated user" under Known limitations |
-| 022 023 039 047 051 069 086 091 108 | An issue with the task's setup, its scoring or the way it runs was found during oracle verification |
+| Required dependency installation | 002, 022, 033 |
+| Repository clone | 023, 033 |
 
-### Deviations from the original benchmark
+These operations can exceed the desktop's default 120-second timeout. Both environments allow up to 900 seconds per command and stop setup if a command fails or times out.
 
-What this adapter does differently from upstream, and why. Parity has not been run, so the effects are expectations.
+Harbor checks the desktop before starting the agent. Both job configurations allow one retry on a fresh VM for a `HealthcheckError`. If the check fails twice, Harbor records an error without assigning a reward.
 
-- **Instruction preamble**: a paragraph explaining the `desktop` command comes before upstream's instruction, which is otherwise unchanged. A terminal agent has to be told how to reach the desktop. It adds no information about the task.
-- **Failed setup**: upstream reverts the VM and retries; here the trial fails without a score, and a retry starts a fresh VM, because the controller cannot revert the VM. No score comes from a partly set-up VM.
-- **Wait for the package manager**: the controller waits for the VM's apt locks to be free before running setup. Right after boot an updater holds them, and setups that install packages then fail silently. It only delays the start of setup.
-- **Reward range**: the reward is upstream's score limited to 0 to 1, the range Harbor expects. On the 75 tasks that pass, every scorer's own score was exactly 1.0, so the limit changed nothing.
-- **Scorer errors**: a scorer error gives no reward and the trial fails, so that a failed scoring is not counted as a score of 0.
-- **Scorer-side programs**: the controller image supplies programs that some scorers run on the scoring host and that upstream's Python dependencies do not include. A result can depend on a program's version.
-- **Multi-phase tasks**: a task that upstream runs in scored phases is generated as a Harbor multi-step task, one step per phase, with no top-level `instruction.md` and `solution/solve.sh`. Each step's reward is upstream's running total, and each step's `min_reward` is upstream's gate.
+### Deviations from the Original Benchmark
 
-### Benchmark bugs discovered
+Local verification was performed over a residential internet connection with the residential proxy disabled to preserve access to locally hosted benchmark websites.
 
-Defects in individual tasks were found while building and checking the oracles. They are not described here, because that would describe gated task content. For the tasks below, the same defect is already reported by others on upstream's public tracker; none of the reports had a maintainer reply as of 2026-12-01.
+The evaluated dataset uses the original task implementations from `osworld-v2.1`. Proposed upstream corrections were tested separately and have not been incorporated into the evaluated dataset.
 
-| Task | Public report on upstream's tracker | Oracle here |
-|---|---|---|
-| 016 | [xlang-ai/OSWorld-V2#474](https://github.com/xlang-ai/OSWorld-V2/issues/474) | Passes |
-| 051 | [xlang-ai/OSWorld-V2#502](https://github.com/xlang-ai/OSWorld-V2/issues/502) | Passes |
-| 086 | [xlang-ai/OSWorld-V2#486](https://github.com/xlang-ai/OSWorld-V2/issues/486) | Passes |
-| 006 | [xlang-ai/OSWorld-V2#498](https://github.com/xlang-ai/OSWorld-V2/issues/498) | Excluded |
-| 020 | [xlang-ai/OSWorld-V2#500](https://github.com/xlang-ai/OSWorld-V2/issues/500) | Excluded |
-| 037 | [xlang-ai/OSWorld-V2#493](https://github.com/xlang-ai/OSWorld-V2/issues/493) | Excluded |
-| 055, 056 | [xlang-ai/OSWorld-V2#460](https://github.com/xlang-ai/OSWorld-V2/issues/460) | Excluded |
-| 093 | [xlang-ai/OSWorld-V2#487](https://github.com/xlang-ai/OSWorld-V2/issues/487) (covers it in part) | Excluded |
+### Known Limitations
 
-The other defects found are recorded privately and are to be reported to upstream.
-
-### Known limitations
-
-- **No simulated user**: upstream gives the agent a simulated user on its human-in-the-loop tasks; here the agent has no channel to it, as in upstream's Claude Code runner. The tasks this touches among the 75 are listed under Known Issues.
-- **No action history for terminal agents**: upstream's scorer can see the actions sent through its step loop. A terminal agent acts on the VM directly, so that list is empty, as it is in upstream's own coding-agent runners. A task whose scorer reads the final action can score differently.
-- **No proxy**: the adapter runs without upstream's proxy pool.
-- **No idle limit**: the agent's session limit is upstream's, 82,800 seconds. Upstream's coding-agent runners also end a session after 1,800 seconds without activity, and Harbor has no idle limit.
-- **Live internet**: the tasks reach the internet, as upstream designs them, and a change in outside content can change a result. Upstream lists 82 of the 108 tasks as offline (`evaluation_examples/test_v2_offline_no_internet.json`) without documenting what the list is for. The oracle passes on 59 of those 82, and on 16 of the other 26: 009 014 016 017 023 027 032 033 039 071 083 086 095 096 097 099.
-- **Mocked websites**: tasks that use them need upstream's deployment ([Task-Web/OSWorld-web](https://github.com/Task-Web/OSWorld-web/tree/osworld-v2.1) at `osworld-v2.1`) running and reachable from the VM and the controller under the host suffix given at generation time. One deployment serves all tasks, as in upstream.
-- **Not self-contained**: the tasks need KVM on the host, the VM image at the host path given at generation, the locally built controller image and the mocked-website deployment.
-- **Gated content in generated tasks**: the generated task directories contain upstream's gated task classes and assets, and the oracles are built from them. Treat them under the gated datasets' access terms.
-- **Docker image**: upstream's release notes say its Docker VM image was not booted as part of the release and do not claim it equivalent to the AWS image. Everything here ran on the Docker image. The same notes say task 029 timed out during setup in upstream's own check; here its setup completed on the first run and its oracle passed.
-- **What an oracle shows**: upstream provides no solutions, so every oracle was written for this adapter, and an oracle may use reference files from upstream's assets. A pass shows that the task can be set up and scored at reward 1.0, not how hard the task is.
-- **Scope of verification**: the mocked-website images were built from the pinned code on 2026-11-23 and not rebuilt for these runs, and the local assets were checked against their download records, not against a full listing of the gated repository.
-- **Resources**: each trial boots a VM with 4 cores and 4 GB of memory. Four concurrent trials were used.
+**Task 090** — The unmodified input receives a reward of `0.0175` in both Harbor and OSWorld-V2. The adapter preserves the original scoring behavior pending upstream remediation through [PR #253](https://huggingface.co/datasets/xlangai/osworld_v2_tasks/discussions/253).
 
 ## Installation / Prerequisites
 
-- Linux host with KVM available to Docker (`/dev/kvm`), Docker with Compose, `uv`, and Harbor.
-- An OSWorld-V2 checkout at tag `osworld-v2.1`, prepared as upstream's README describes:
-  ```bash
-  git clone https://github.com/xlang-ai/OSWorld-V2 && cd OSWorld-V2
-  git switch --detach osworld-v2.1
-  uv sync --frozen
-  # after accepting access to xlangai/osworld_v2_tasks and xlangai/osworld_v2_assets_gated on Hugging Face:
-  uvx --from huggingface_hub hf auth login
-  uv run scripts/tools/download_osworld_v2_tasks.py --benchmark-release osworld-v2.1
-  uv run scripts/tools/download_osworld_v2_assets.py --benchmark-release osworld-v2.1 \
-    --target-dir cache/osworld_v2_assets --clean
-  ```
-- The Ubuntu VM image `osworld-v2-ubuntu-x86.qcow2` (about 14 GB unpacked), which upstream's Docker provider downloads into `docker_vm_data/` of the checkout on first use. Pass another location with `--qcow2-path`.
-- The mocked-website deployment, for the tasks that use websites: follow [Task-Web/OSWorld-web](https://github.com/Task-Web/OSWorld-web/tree/osworld-v2.1) at `osworld-v2.1`, then pass its host suffix with `--website-host-suffix`. A local deployment can be reached from the VMs through the Docker bridge gateway address combined with a wildcard DNS name (`<gateway address>.nip.io`).
-- For tasks whose scorer calls a judge model: upstream's `OSWORLD_EVAL_MODEL_*` variables and the provider's API key, exported in the shell that starts the run.
-- The adapter itself has no Python dependencies:
-  ```bash
-  cd src/osworld-v2
-  uv sync
-  ```
+The provided job configurations run each desktop VM through Docker with KVM acceleration. The following instructions apply to a Linux workstation or server running Harbor and Docker on the same host.
+
+### Docker host requirements
+
+- Linux x86_64 with KVM support (`/dev/kvm`)
+- Docker Engine and Docker Compose
+- Python 3.12 or later
+- [uv](https://docs.astral.sh/uv/), Git, `rsync` and `unzip`
+
+On Ubuntu 24.04, install the build tools and OpenCV libraries required by the benchmark's Python environment.
+
+```bash
+sudo apt install build-essential python3-dev linux-libc-dev libgl1 libglib2.0-0t64
+```
+
+Install Harbor and the adapter from the adapters repository root.
+
+```bash
+uv tool install harbor
+uv sync --project src/osworld-v2
+```
+
+### Benchmark setup
+
+Follow the upstream [package setup](https://github.com/xlang-ai/OSWorld-V2/blob/osworld-v2.1/README.md#package-setup) and [task download instructions](https://github.com/xlang-ai/OSWorld-V2/blob/osworld-v2.1/README.md#download-task-classes-and-assets) for `osworld-v2.1`.
+
+Access to both [task definitions](https://huggingface.co/datasets/xlangai/osworld_v2_tasks) and [task assets](https://huggingface.co/datasets/xlangai/osworld_v2_assets_gated) is required.
+
+From the OSWorld-V2 checkout, download the desktop VM image specified in the [release manifest](https://github.com/xlang-ai/OSWorld-V2/blob/osworld-v2.1/benchmark_releases/osworld-v2.1.json).
+
+```bash
+uvx --from huggingface_hub hf download xlangai/v2-image \
+    osworld-v2-ubuntu-x86.qcow2.zip \
+    --repo-type dataset \
+    --revision 6e16459a2feb5a8f1ed65babcfe7a2a6205d049d \
+    --local-dir docker_vm_data
+
+sha256sum docker_vm_data/osworld-v2-ubuntu-x86.qcow2.zip
+```
+
+Verify the checksum against `provider_images.docker.ubuntu.artifact_sha256` in the release manifest before extracting.
+
+```bash
+unzip docker_vm_data/osworld-v2-ubuntu-x86.qcow2.zip \
+    -d docker_vm_data
+
+export OSWORLD_V2_ROOT="$PWD"
+```
+
+The shared Ubuntu 24.04 controller image provides the benchmark's scoring dependencies and is built during [task generation](#usage-create-task-directories) with `--build-controller-image`.
+
+### Networking and self-hosted services
+
+The desktop VM runs services that use `172.17.0.0/16` and `172.25.0.0/16`. Keep trial networks and service addresses outside these ranges.
+
+When using Docker's default address pools, reserve `172.25.0.0/16` once on the Docker host to prevent its allocation to a trial network.
+
+```bash
+docker network create --driver bridge \
+    --subnet 172.25.0.0/16 reserve-172-25
+```
+
+The full dataset requires the following self-hosted services.
+
+- [OSWorld-web](https://github.com/Task-Web/OSWorld-web/tree/osworld-v2.1) at `osworld-v2.1`
+- [GitLab](https://github.com/Task-Web/gitlab) with GitLab Pages enabled and a registered runner
+
+Both services must be accessible from the controller and desktop VM. If they share a host, leave ports 80 and 443 with OSWorld-web's Caddy proxy. Remove GitLab's host mappings for those ports, connect GitLab to Caddy's network and route the GitLab hostname and wildcard Pages domain through Caddy.
+
+Export the following variables before generating and running tasks.
+
+| Variable | Description |
+|---|---|
+| `WEBSITE_HOST_SUFFIX` | The `HOST_SUFFIX` used by OSWorld-web |
+| `GITLAB_URL` | URL of the self-hosted GitLab instance |
+| `GITLAB_PRIVATE_TOKEN` | GitLab administrator access token |
+
+The generator writes the website host suffix and absolute VM disk path into each task. Regenerate the tasks with `--overwrite` if either changes.
+
+### LLM Judge and Simulated User
+
+Some tasks use an LLM to evaluate results or simulate user interaction. Oracle verification used Claude Sonnet 4.6 for both, following the [upstream configuration](https://github.com/xlang-ai/OSWorld-V2/blob/osworld-v2.1/scripts/bash/run_multienv_claude.sh#L19-L28).
+
+Export `ANTHROPIC_API_KEY` and the following settings in the shell where you run Harbor.
+
+```bash
+export OSWORLD_EVAL_MODEL_PROVIDER=anthropic
+export OSWORLD_EVAL_MODEL_NAME=claude-sonnet-4-6
+export OSWORLD_EVAL_MODEL_API_KEY_ENV=ANTHROPIC_API_KEY
+
+export OSWORLD_USER_SIM_PROVIDER=anthropic
+export OSWORLD_USER_SIM_MODEL=claude-sonnet-4-6
+export OSWORLD_USER_SIM_API_KEY_ENV=ANTHROPIC_API_KEY
+```
 
 ## Troubleshooting
 
-- **Environment start fails at once with a controller error.** The controller exits when the task's setup fails, so that the trial is not scored on a broken start. The cause is in the controller's log; common ones are an unreachable website deployment or a wrong host suffix.
-- **Environment start takes minutes.** The first build of a task copies its assets into the controller image; some tasks have several hundred megabytes. Tasks that ask for a larger disk also grow the VM's volume at start.
-- **`/dev/kvm` missing or not permitted.** The `vm` service needs it; without KVM the VM does not boot in usable time.
-- **A website task scores 0 with the oracle.** Check that the site answers from inside a container at `http://<site>.<suffix>`, and that the suffix given at generation matches the running deployment.
-- **Stale task directories after changing the checkout or the suffix.** Regenerate with `--overwrite`, and rebuild the controller image with `--build-controller-image` after the checkout changes.
+For unexpected results, inspect the individual trial's `result.json` under `jobs/<job_name>/<trial_name>/` or `trials/<trial_name>/`. A trial can contain both a reward and an exception.
+
+| Issue | Resolution |
+|---|---|
+| Desktop VM fails to start | Confirm `/dev/kvm` is accessible to Docker and the configured VM disk exists on the Docker host. |
+| Controller image unavailable | Repeat task generation with `--build-controller-image`. |
+| Mocked websites are accessible from the host but unreachable from the desktop VM | Check for overlapping network ranges and verify the subnet reservation described under [Networking and self-hosted services](#networking-and-self-hosted-services). Docker network pruning can remove the reservation. |
+| Tasks reference an outdated website deployment or VM disk path | Regenerate the affected tasks with `--overwrite` using the updated configuration. |
+| Excessive memory usage during parallel execution | Both job configurations run four trials concurrently by default. Append `--n-concurrent 1` to run them sequentially. |
+| `HealthcheckError` during task initialization | Run the affected task individually. During initialization, identify its controller container with `docker ps` and inspect its setup logs using `docker logs -f <container_name>`. |
 
 ## Citation
 
